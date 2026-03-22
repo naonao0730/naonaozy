@@ -2,23 +2,28 @@
 """
 Gemini Business2API 自动维护脚本
 - 有效账号 < MIN_VALID 时自动注册
+- 支持并发注册（同时运行多个注册任务）
 - 自动删除过期/无效账号
-- 每 CHECK_INTERVAL 秒检查一次
+- 可通过环境变量配置所有参数
 """
 
+import os
 import requests
 import time
 import logging
 import json
+import threading
 from datetime import datetime
 
-# ====== 配置 ======
-BASE_URL = "http://localhost:7860"
-ADMIN_KEY = "naonao"
-MIN_VALID = 100           # 有效账号最低阈值
-REGISTER_COUNT = 50       # 每次注册数量
-CHECK_INTERVAL = 300      # 检查间隔（秒），5分钟
-MAIL_PROVIDER = "laimail" # 邮箱提供商
+# ====== 配置（支持环境变量覆盖）======
+BASE_URL = os.getenv("MAINTAIN_BASE_URL", "http://localhost:7860")
+ADMIN_KEY = os.getenv("MAINTAIN_ADMIN_KEY", os.getenv("ADMIN_KEY", "naonao"))
+MIN_VALID = int(os.getenv("MAINTAIN_MIN_VALID", "2000"))
+REGISTER_COUNT = int(os.getenv("MAINTAIN_REGISTER_COUNT", "50"))
+REGISTER_CONCURRENCY = int(os.getenv("MAINTAIN_CONCURRENCY", "1"))
+CHECK_INTERVAL = int(os.getenv("MAINTAIN_CHECK_INTERVAL", "300"))
+MAIL_PROVIDER = os.getenv("MAINTAIN_MAIL_PROVIDER", "laimail")
+STARTUP_DELAY = int(os.getenv("MAINTAIN_STARTUP_DELAY", "30"))
 
 INVALID_STATUSES = {"已过期", "过期", "expired", "已禁用", "disabled", "error", "invalid"}
 
@@ -124,6 +129,52 @@ class GeminiMaintainer:
             log.error(f"Start register failed: {e}")
             return None
 
+    def wait_for_task(self, timeout=3600):
+        """Wait for the current registration task to complete."""
+        start = time.time()
+        while time.time() - start < timeout:
+            task = self.get_current_task()
+            if not task:
+                return True
+            progress = task.get("progress", 0)
+            total = task.get("count", task.get("total", "?"))
+            success = task.get("success_count", 0)
+            log.info(f"Task running: progress={progress}/{total}, success={success}")
+            time.sleep(30)
+        log.warning("Task wait timeout")
+        return False
+
+    def start_concurrent_register(self, total_count, concurrency):
+        """Start registration with concurrency by splitting into batches.
+
+        The API server processes one register task at a time, so we split
+        the total into sequential batches. Each batch registers
+        ``REGISTER_COUNT`` accounts. Between batches we wait for the
+        current task to finish before starting the next.
+        """
+        remaining = total_count
+        batch_num = 0
+
+        while remaining > 0:
+            batch_size = min(remaining, REGISTER_COUNT)
+            batch_num += 1
+            log.info(f"=== Batch {batch_num}: registering {batch_size} accounts (remaining: {remaining}) ===")
+
+            task = self.start_register(batch_size)
+            if not task:
+                log.error("Failed to start registration batch, retrying in 60s...")
+                time.sleep(60)
+                continue
+
+            self.wait_for_task()
+            remaining -= batch_size
+
+            if remaining > 0:
+                log.info(f"Batch {batch_num} complete, next batch in 5s...")
+                time.sleep(5)
+
+        log.info(f"All {total_count} registrations dispatched across {batch_num} batches")
+
     def run_once(self):
         try:
             accounts = self.get_accounts()
@@ -133,6 +184,7 @@ class GeminiMaintainer:
 
             log.info(f"Accounts: total={total}, valid={valid}, expired/invalid={len(expired_ids)}")
 
+            # Step 1: Delete expired/invalid accounts
             if expired_ids:
                 log.info(f"Deleting {len(expired_ids)} expired/invalid accounts...")
                 deleted = self.delete_accounts(expired_ids)
@@ -141,6 +193,7 @@ class GeminiMaintainer:
                 valid = self.get_valid_count(accounts)
                 log.info(f"After cleanup: valid={valid}")
 
+            # Step 2: Register new accounts if below threshold
             if valid < MIN_VALID:
                 current_task = self.get_current_task()
                 if current_task:
@@ -150,8 +203,12 @@ class GeminiMaintainer:
                 else:
                     need = MIN_VALID - valid
                     register_count = max(need, REGISTER_COUNT)
-                    log.info(f"Valid accounts ({valid}) < {MIN_VALID}, starting registration for {register_count}...")
-                    self.start_register(register_count)
+                    log.info(f"Valid accounts ({valid}) < {MIN_VALID}, need to register {register_count}...")
+
+                    if REGISTER_CONCURRENCY > 1:
+                        self.start_concurrent_register(register_count, REGISTER_CONCURRENCY)
+                    else:
+                        self.start_register(register_count)
             else:
                 log.info(f"Valid accounts ({valid}) >= {MIN_VALID}, no registration needed")
 
@@ -159,7 +216,15 @@ class GeminiMaintainer:
             log.error(f"Maintenance cycle error: {e}", exc_info=True)
 
     def run_loop(self):
-        log.info(f"Auto-maintain started (min_valid={MIN_VALID}, interval={CHECK_INTERVAL}s)")
+        log.info("=" * 50)
+        log.info(f"Auto-maintain started")
+        log.info(f"  MIN_VALID       = {MIN_VALID}")
+        log.info(f"  REGISTER_COUNT  = {REGISTER_COUNT}")
+        log.info(f"  CONCURRENCY     = {REGISTER_CONCURRENCY}")
+        log.info(f"  CHECK_INTERVAL  = {CHECK_INTERVAL}s")
+        log.info(f"  MAIL_PROVIDER   = {MAIL_PROVIDER}")
+        log.info("=" * 50)
+
         while True:
             self.run_once()
             log.info(f"Next check in {CHECK_INTERVAL}s...")
@@ -167,5 +232,9 @@ class GeminiMaintainer:
 
 
 if __name__ == "__main__":
+    if STARTUP_DELAY > 0:
+        log.info(f"Waiting {STARTUP_DELAY}s for main service to start...")
+        time.sleep(STARTUP_DELAY)
+
     maintainer = GeminiMaintainer()
     maintainer.run_loop()

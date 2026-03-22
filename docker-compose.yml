@@ -9,11 +9,30 @@ services:
       - ./data:/app/data
       - ./core:/app/core:ro
       - ./main.py:/app/main.py:ro
-      - ./static:/app/static:ro
       - ./auto_maintain.py:/app/auto_maintain.py:ro
+      - ./static:/app/static:ro
     env_file:
       - .env
+    environment:
+      - MAINTAIN_MIN_VALID=2000
+      - MAINTAIN_REGISTER_COUNT=50
+      - MAINTAIN_CONCURRENCY=1
+      - MAINTAIN_CHECK_INTERVAL=300
+      - MAINTAIN_MAIL_PROVIDER=laimail
+      - MAINTAIN_STARTUP_DELAY=30
+      - DISPLAY=:99
+    command: >
+      bash -c "
+        rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 &&
+        Xvfb :99 -screen 0 1280x800x24 -ac +extension GLX +render -noreset &
+        sleep 2 &&
+        export DISPLAY=:99 &&
+        python -u auto_maintain.py &
+        exec python -u main.py
+      "
     restart: unless-stopped
+    depends_on:
+      - socks5-proxy
     networks:
       - default
       - grok2api_default
@@ -28,6 +47,21 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  socks5-proxy:
+    image: socks5-pool
+    container_name: socks5-proxy
+    ports:
+      - "11080:1080"
+      - "18080:8080"
+    restart: unless-stopped
+    networks:
+      - default
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
 
 networks:
   grok2api_default:
