@@ -4,21 +4,31 @@ services:
     container_name: gemini-business2api
     ports:
       - "7860:7860"
+    shm_size: "512m"
     volumes:
       - ./data:/app/data
+      - ./core:/app/core:ro
+      - ./main.py:/app/main.py:ro
+      - ./static:/app/static:ro
+      - ./auto_maintain.py:/app/auto_maintain.py:ro
     env_file:
       - .env
     restart: unless-stopped
-    # 健康检查
+    networks:
+      - default
+      - grok2api_default
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:7860/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 10s
-    # 日志限制
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  grok2api_default:
+    external: true
